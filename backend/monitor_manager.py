@@ -936,6 +936,29 @@ environment={env_vars}
             if conn:
                 conn.close()
 
+    def handle_symbols_list_tail_scores_updated(
+        self, payload: Optional[Dict[str, Any]] = None
+    ) -> None:
+        """
+        Alert that ``live_data.symbols_list`` LT/UT scores were rewritten.
+
+        Notify-only for now — no monitor_list changes. Future automation can
+        hang off this path after hourly public_trades_drive_sync scoring.
+        """
+        data = payload if isinstance(payload, dict) else {}
+        rows = data.get("rows_updated")
+        scores = data.get("scores")
+        self.log_event(
+            "TAIL_SCORES_UPDATED",
+            f"symbols_list LT/UT scores updated (notify only) rows={rows} scores={scores}",
+        )
+        _logger.info(
+            "symbols_list_tail_scores_updated rows=%s source=%s scores=%s",
+            rows,
+            data.get("source"),
+            scores,
+        )
+
     def handle_bankroll_update(
         self,
         bankroll_stepped_down: bool = False,
@@ -3706,6 +3729,9 @@ def start_monitor_manager_redis_subscriber() -> None:
                                     halt_sas if isinstance(halt_sas, list) else None
                                 ),
                             )
+                            continue
+                        if data.get("type") == "symbols_list_tail_scores_updated":
+                            monitor_manager.handle_symbols_list_tail_scores_updated(data)
                             continue
                         monitor_manager.handle_trade_status_update(
                             data.get("trade_id"),

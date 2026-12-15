@@ -1,13 +1,16 @@
 #!/usr/bin/env node
 /**
- * Upload local cycle packages to Google Drive under DATA/HISTORICAL_DATA/BACKTESTING_DATA.
+ * Move local cycle packages to Google Drive under DATA/HISTORICAL_DATA/BACKTESTING_DATA.
  *
  * Mirrors relative paths from the local backtesting_data root, e.g.:
  *   KXBTC15M/2026/2026_07_JUL/KXBTC15M-….tar.xz
+ * After a successful create, update, or same-size skip, the local file is removed
+ * so Drive is the only copy. Pass --keep-local to leave the local file.
  *
  * Usage (from repo root):
  *   node scripts/gdrive/upload-backtesting-data.js
  *   node scripts/gdrive/upload-backtesting-data.js --dry-run
+ *   node scripts/gdrive/upload-backtesting-data.js --keep-local
  *   node scripts/gdrive/upload-backtesting-data.js --local PATH --folder-id ID
  *
  * Env:
@@ -17,7 +20,7 @@
  */
 
 import { google } from "googleapis";
-import { createReadStream, existsSync, readFileSync, statSync } from "fs";
+import { createReadStream, existsSync, readFileSync, statSync, unlinkSync } from "fs";
 import { readdir } from "fs/promises";
 import { basename, dirname, join, relative, resolve } from "path";
 import { fileURLToPath } from "url";
@@ -62,17 +65,19 @@ function loadJson(path) {
 function parseArgs() {
   const args = process.argv.slice(2);
   let dryRun = false;
+  let keepLocal = false;
   let localRoot = null;
   let folderId = process.env.GDRIVE_BACKTESTING_DATA_FOLDER_ID || DEFAULT_FOLDER_ID;
   const onlyFiles = [];
   for (let i = 0; i < args.length; i++) {
     if (args[i] === "--dry-run") dryRun = true;
+    else if (args[i] === "--keep-local") keepLocal = true;
     else if (args[i] === "--local" && args[i + 1]) localRoot = resolve(args[++i]);
     else if (args[i] === "--folder-id" && args[i + 1]) folderId = args[++i];
     else if (args[i] === "--file" && args[i + 1]) onlyFiles.push(resolve(args[++i]));
     else if (args[i] === "--help" || args[i] === "-h") {
       console.log(
-        "Usage: node scripts/gdrive/upload-backtesting-data.js [--dry-run] [--local PATH] [--folder-id ID] [--file PATH ...]",
+        "Usage: node scripts/gdrive/upload-backtesting-data.js [--dry-run] [--keep-local] [--local PATH] [--folder-id ID] [--file PATH ...]",
       );
       process.exit(0);
     }
@@ -87,7 +92,7 @@ function parseArgs() {
       ? resolve(envRoot)
       : resolve(repoRoot, "backend/data/historical_data/backtesting_data");
   }
-  return { dryRun, localRoot, folderId, onlyFiles };
+  return { dryRun, keepLocal, localRoot, folderId, onlyFiles };
 }
 
 async function walkTarXz(root) {
@@ -218,7 +223,7 @@ async function uploadFile(drive, parentId, localPath) {
 }
 
 async function main() {
-  const { dryRun, localRoot, folderId, onlyFiles } = parseArgs();
+  const { dryRun, keepLocal, localRoot, folderId, onlyFiles } = parseArgs();
   if (!existsSync(localRoot)) {
     console.error(`Local root missing: ${localRoot}`);
     process.exit(1);
@@ -287,6 +292,10 @@ async function main() {
       else if (result.status === "update") updated += 1;
       else created += 1;
       console.log(`${result.status.toUpperCase()} ${rel} (${result.size} bytes) id=${result.id}`);
+      if (!keepLocal) {
+        unlinkSync(localPath);
+        console.log(`MOVED ${rel}`);
+      }
     } catch (e) {
       failed += 1;
       console.error(`FAIL ${rel}: ${e.message || e}`);

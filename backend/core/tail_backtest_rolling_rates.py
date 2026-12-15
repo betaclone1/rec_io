@@ -226,14 +226,56 @@ def tail_score_from_win_rate(
     return int(round((wr_pct - baseline) * 100.0))
 
 
+def notify_monitor_manager_tail_scores_updated(
+    *,
+    rows_updated: int,
+    scores: dict[str, dict[str, Optional[int]]],
+) -> None:
+    """Alert monitor_manager that ``symbols_list`` LT/UT scores were rewritten.
+
+    Notify-only for now (MM logs and ignores). Automation can hang off
+    ``type=symbols_list_tail_scores_updated`` later. Uses the existing
+    ``rec_io:mm:trade_events`` channel — not the db_changes backbone.
+    """
+    try:
+        from backend.core.trading_redis_comms import (
+            publish_monitor_manager_event,
+            use_trading_redis_comms,
+        )
+
+        if not use_trading_redis_comms():
+            return
+        ok = publish_monitor_manager_event(
+            {
+                "type": "symbols_list_tail_scores_updated",
+                "rows_updated": int(rows_updated),
+                "scores": scores,
+                "source": "tail_backtest_rolling_rates",
+            }
+        )
+        if ok:
+            log.info(
+                "notified monitor_manager symbols_list_tail_scores_updated rows=%s",
+                rows_updated,
+            )
+        else:
+            log.warning(
+                "monitor_manager notify skipped/failed for symbols_list_tail_scores_updated"
+            )
+    except Exception:
+        log.exception("monitor_manager tail-score notify failed")
+
+
 def sync_symbols_list_tail_scores(conn) -> int:
     """Write latest 30d LT/UT scores onto ``live_data.symbols_list``.
 
     Called whenever rolling rates are upserted so the roster stays the single
     place other surfaces can read the same scores the tails UI shows.
+    After commit, notifies monitor_manager (alert only; no monitor DML yet).
     """
     from backend.core.tail_backtest_rolling_rates_read import SERIES_META
 
+    scores: dict[str, dict[str, Optional[int]]] = {}
     with conn.cursor() as cur:
         cur.execute(
             """
@@ -262,6 +304,7 @@ def sync_symbols_list_tail_scores(conn) -> int:
                 continue
             lt_s = tail_score_from_win_rate(rates[0], side="lt")
             ut_s = tail_score_from_win_rate(rates[1], side="ut")
+            scores[sym] = {"lower_tail_score": lt_s, "upper_tail_score": ut_s}
             cur.execute(
                 """
                 UPDATE live_data.symbols_list
@@ -272,6 +315,7 @@ def sync_symbols_list_tail_scores(conn) -> int:
             )
             updated += cur.rowcount
     conn.commit()
+    notify_monitor_manager_tail_scores_updated(rows_updated=updated, scores=scores)
     return updated
 
 

@@ -55,3 +55,29 @@ def test_tail_score_from_win_rate_matches_ui_formula():
     # 98.3897% UT → (98.3897 - 99) * 100 = -61.03 → -61
     assert rr.tail_score_from_win_rate(0.983897, side="ut") == -61
     assert rr.tail_score_from_win_rate(None, side="lt") is None
+
+
+def test_notify_monitor_manager_tail_scores_updated_publishes(monkeypatch):
+    calls = []
+
+    monkeypatch.setattr(
+        "backend.core.trading_redis_comms.use_trading_redis_comms",
+        lambda: True,
+    )
+
+    def _pub(payload, r=None):
+        calls.append(payload)
+        return True
+
+    monkeypatch.setattr(
+        "backend.core.trading_redis_comms.publish_monitor_manager_event",
+        _pub,
+    )
+    rr.notify_monitor_manager_tail_scores_updated(
+        rows_updated=1,
+        scores={"BTC": {"lower_tail_score": 10, "upper_tail_score": -5}},
+    )
+    assert len(calls) == 1
+    assert calls[0]["type"] == "symbols_list_tail_scores_updated"
+    assert calls[0]["rows_updated"] == 1
+    assert calls[0]["scores"]["BTC"]["lower_tail_score"] == 10

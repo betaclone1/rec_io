@@ -43,7 +43,7 @@ Nightly cron runs this after the DO droplet snapshot — see ``docs/PRODUCTION_H
 Default Drive target (``eric@rec-io.com``): ``DATA / HISTORICAL_DATA / BACKTESTING_DATA``  
 Folder ID: ``1Jlhz57hSXMYe8Yr_GtIJsaXY0GAW6L1v`` (override with ``GDRIVE_BACKTESTING_DATA_FOLDER_ID``).
 
-Mirrors local layout under that folder (e.g. ``KXBTC15M/2026/2026_07_JUL/*.tar.xz``). Creates missing subfolders. Skips uploads when a same-name file already has the same size.
+Mirrors local layout under that folder (e.g. ``KXBTC15M/2026/2026_07_JUL/*.tar.xz``). Creates missing subfolders. Skips uploads when a same-name file already has the same size. After a successful create, update, or same-size skip, the local ``.tar.xz`` is removed so Drive holds the only copy. Pass ``--keep-local`` to leave the local file.
 
 The hourly supervisor program ``cycle_packager`` calls this after each successful local package when credentials resolve (``CYCLE_GDRIVE_UPLOAD=1``; legacy ``BTC15M_CYCLE_GDRIVE_UPLOAD``). Disable with ``CYCLE_GDRIVE_UPLOAD=0``.
 

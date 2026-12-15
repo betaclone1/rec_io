@@ -233,3 +233,7 @@ docs/BACKTEST_*_YTD_*.md
 scripts/backtest/pull_commod_15m_public_trades_range.py
 scripts/backtest/run_commod_exact_cent_cum2500_after_pull.py
 scripts/backtest/write_exact_cent_cum2500_doc.py
+
+# Local scratch / lab experiments (do not track)
+tmp/
+labs/

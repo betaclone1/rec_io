@@ -94,10 +94,11 @@ def _node_bin() -> Optional[str]:
 
 def upload_cycle_packages(paths: Sequence[Path]) -> bool:
     """
-    Upload one or more local ``.tar.xz`` packages to Drive.
+    Move one or more local ``.tar.xz`` packages to Drive.
 
     Returns True on success (or nothing to do). False on hard failure.
-    Local packaging remains authoritative — callers should log failures, not roll back.
+    A successful upload removes the local file so Drive is the only copy.
+    Callers should log failures; files that fail to upload stay on disk.
     """
     files: List[Path] = []
     for p in paths:

@@ -612,6 +612,12 @@ def fetch_spot_candles_for_market(
             sources.append(str(path))
         except Exception as exc:
             errors.append(f"{ticker}: {type(exc).__name__}: {exc}")
+        finally:
+            try:
+                if path.is_file():
+                    path.unlink()
+            except OSError:
+                pass
 
     candles = [by_ts[k] for k in sorted(by_ts)]
     if not candles:
