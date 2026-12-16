@@ -4504,11 +4504,7 @@
             // Show custom option if current sort is custom
             const customOption = sortPicker.querySelector('option[value="custom"]');
             if (customOption) {
-              if (currentSortBy === 'custom') {
-                customOption.style.display = '';
-              } else {
-                customOption.style.display = 'none';
-              }
+              customOption.style.display = '';
             }
             sortPicker.value = currentSortBy;
           }
@@ -8959,6 +8955,12 @@
         </div>
       </div>
       <div class="uat-modal-body">
+      <div id="m_uatAutoLiveRow" class="uat-auto-live-row" style="display:none; margin-bottom:12px;">
+        <label for="m_uatAutoLive" style="display:flex; align-items:center; gap:8px; font-size:0.9rem; color:#e2e8f0; font-weight:600; cursor:pointer; user-select:none;">
+          <input type="checkbox" id="m_uatAutoLive" class="uat-auto-live-cb" />
+          Auto Live
+        </label>
+      </div>
       <div class="uat-bankroll-block" style="margin-bottom:14px; display:flex; flex-direction:column; align-items:flex-start; gap:10px;">
         <label for="m_uatDynamicBankroll" style="display:flex; align-items:center; gap:8px; font-size:0.9rem; color:#e2e8f0; font-weight:600; cursor:pointer; user-select:none;">
           <input type="checkbox" id="m_uatDynamicBankroll" class="uat-dynamic-bankroll-cb" />
@@ -9833,6 +9835,8 @@
         const isHighWaterFamily = !!(isHighWaterScalp || isHighWaterTest1);
         const tailStrategy = !!isTailStrategy;
         const disp = (on) => (on ? '' : 'none');
+        const autoLiveRow = document.getElementById('m_uatAutoLiveRow');
+        if (autoLiveRow) autoLiveRow.style.display = disp(tailStrategy);
         const setForId = (id, visible) => {
           const el = document.getElementById(id);
           if (el) el.style.display = disp(visible);
@@ -11558,6 +11562,15 @@
           setChk('m_uatMonitorTestFilter', v !== undefined && v !== null ? !!v : !!(monitor && (monitor.test_filter === true || monitor.test_filter === 'true' || monitor.test_filter === 1)));
         }
         {
+          const al = data.auto_live;
+          setChk(
+            'm_uatAutoLive',
+            al !== undefined && al !== null
+              ? !!al
+              : !!(monitor && (monitor.auto_live === true || monitor.auto_live === 'true' || monitor.auto_live === 1))
+          );
+        }
+        {
           const rv = data.reverse;
           setChk('m_uatMonitorReverse', rv !== undefined && rv !== null ? !!rv : !!(monitor && (monitor.reverse === true || monitor.reverse === 'true' || monitor.reverse === 1)));
         }
@@ -12088,6 +12101,10 @@
             payload.reverse = mRevEl ? mRevEl.checked : false;
             {
               const isTailSave = uatMobileIsLowerTail(currentStrategy) || uatMobileIsUpperTail(currentStrategy);
+              if (isTailSave) {
+                const mAutoLiveEl = document.getElementById('m_uatAutoLive');
+                payload.auto_live = mAutoLiveEl ? !!mAutoLiveEl.checked : false;
+              }
               const exec = mobileResolveExecutionOrderForSave(uatModal, isTailSave);
               if (exec.error) {
                 alert(exec.error);

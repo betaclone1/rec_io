@@ -1998,7 +1998,7 @@
                 <option value="return">Ret</option>
                 <option value="pnl">PnL</option>
                 <option value="uptime">Uptime</option>
-                <option value="custom" style="display: none;">Custom</option>
+                <option value="custom">Custom</option>
               </select>
             </div>
             <div style="font-size: 12px; user-select: none; color: white; display: flex; align-items: center; gap: 6px; margin: 0; cursor: pointer;" id="viewModeToggle" onclick="toggleViewMode()">
@@ -4664,14 +4664,10 @@
           // Update sort picker
           const sortPicker = document.getElementById('sortPicker');
           if (sortPicker) {
-            // Show custom option if current sort is custom
+            // Custom stays selectable so drag-order mode cannot disappear from the UI.
             const customOption = sortPicker.querySelector('option[value="custom"]');
             if (customOption) {
-              if (currentSortBy === 'custom') {
-                customOption.style.display = '';
-              } else {
-                customOption.style.display = 'none';
-              }
+              customOption.style.display = '';
             }
             sortPicker.value = currentSortBy;
           }
