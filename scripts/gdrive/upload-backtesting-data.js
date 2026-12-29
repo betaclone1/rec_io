@@ -4,8 +4,10 @@
  *
  * Mirrors relative paths from the local backtesting_data root, e.g.:
  *   KXBTC15M/2026/2026_07_JUL/KXBTC15M-….tar.xz
- * After a successful create, update, or same-size skip, the local file is removed
- * so Drive is the only copy. Pass --keep-local to leave the local file.
+ * After a successful create, update, or identical-file skip, and once Drive's
+ * MD5 matches the local file, the local file is removed so Drive is the only
+ * copy. Pass --keep-local to leave the local file. Pass --preserve-existing to
+ * store a differing file beside the existing Drive copy instead of replacing it.
  *
  * Usage (from repo root):
  *   node scripts/gdrive/upload-backtesting-data.js
@@ -20,6 +22,7 @@
  */
 
 import { google } from "googleapis";
+import { createHash } from "crypto";
 import { createReadStream, existsSync, readFileSync, statSync, unlinkSync } from "fs";
 import { readdir } from "fs/promises";
 import { basename, dirname, join, relative, resolve } from "path";
@@ -66,18 +69,20 @@ function parseArgs() {
   const args = process.argv.slice(2);
   let dryRun = false;
   let keepLocal = false;
+  let preserveExisting = false;
   let localRoot = null;
   let folderId = process.env.GDRIVE_BACKTESTING_DATA_FOLDER_ID || DEFAULT_FOLDER_ID;
   const onlyFiles = [];
   for (let i = 0; i < args.length; i++) {
     if (args[i] === "--dry-run") dryRun = true;
     else if (args[i] === "--keep-local") keepLocal = true;
+    else if (args[i] === "--preserve-existing") preserveExisting = true;
     else if (args[i] === "--local" && args[i + 1]) localRoot = resolve(args[++i]);
     else if (args[i] === "--folder-id" && args[i + 1]) folderId = args[++i];
     else if (args[i] === "--file" && args[i + 1]) onlyFiles.push(resolve(args[++i]));
     else if (args[i] === "--help" || args[i] === "-h") {
       console.log(
-        "Usage: node scripts/gdrive/upload-backtesting-data.js [--dry-run] [--keep-local] [--local PATH] [--folder-id ID] [--file PATH ...]",
+        "Usage: node scripts/gdrive/upload-backtesting-data.js [--dry-run] [--keep-local] [--preserve-existing] [--local PATH] [--folder-id ID] [--file PATH ...]",
       );
       process.exit(0);
     }
@@ -92,7 +97,7 @@ function parseArgs() {
       ? resolve(envRoot)
       : resolve(repoRoot, "backend/data/historical_data/backtesting_data");
   }
-  return { dryRun, keepLocal, localRoot, folderId, onlyFiles };
+  return { dryRun, keepLocal, preserveExisting, localRoot, folderId, onlyFiles };
 }
 
 async function walkTarXz(root) {
@@ -180,7 +185,7 @@ async function findExistingFile(drive, parentId, name) {
     `and trashed = false`;
   const res = await drive.files.list({
     q,
-    fields: "files(id, name, size)",
+    fields: "files(id, name, size, md5Checksum)",
     pageSize: 5,
     supportsAllDrives: true,
     includeItemsFromAllDrives: true,
@@ -188,23 +193,48 @@ async function findExistingFile(drive, parentId, name) {
   return res.data.files?.[0] || null;
 }
 
-async function uploadFile(drive, parentId, localPath) {
-  const name = basename(localPath);
+async function md5File(localPath) {
+  const hash = createHash("md5");
+  for await (const chunk of createReadStream(localPath)) hash.update(chunk);
+  return hash.digest("hex");
+}
+
+function verifyRemote(remote, size, md5) {
+  if (String(remote.size) !== String(size) || remote.md5Checksum !== md5) {
+    throw new Error(
+      `Drive copy ${remote.id} does not match local file ` +
+        `(remote size=${remote.size} md5=${remote.md5Checksum}, local size=${size} md5=${md5})`,
+    );
+  }
+}
+
+async function uploadFile(drive, parentId, localPath, preserveExisting) {
+  let name = basename(localPath);
   const size = statSync(localPath).size;
-  const existing = await findExistingFile(drive, parentId, name);
-  if (existing && String(existing.size) === String(size)) {
+  const md5 = await md5File(localPath);
+  let existing = await findExistingFile(drive, parentId, name);
+  if (existing && existing.md5Checksum === md5 && String(existing.size) === String(size)) {
     return { status: "skip", id: existing.id, name, size };
   }
+  if (existing && preserveExisting) {
+    name = name.replace(/\.tar\.xz$/, `.alt-${md5.slice(0, 12)}.tar.xz`);
+    existing = await findExistingFile(drive, parentId, name);
+    if (existing) {
+      verifyRemote(existing, size, md5);
+      return { status: "skip", id: existing.id, name, size };
+    }
+  }
   if (existing) {
-    await drive.files.update({
+    const updated = await drive.files.update({
       fileId: existing.id,
       media: {
         mimeType: "application/x-xz",
         body: createReadStream(localPath),
       },
-      fields: "id, name, size",
+      fields: "id, name, size, md5Checksum",
       supportsAllDrives: true,
     });
+    verifyRemote(updated.data, size, md5);
     return { status: "update", id: existing.id, name, size };
   }
   const created = await drive.files.create({
@@ -216,14 +246,15 @@ async function uploadFile(drive, parentId, localPath) {
       mimeType: "application/x-xz",
       body: createReadStream(localPath),
     },
-    fields: "id, name, size",
+    fields: "id, name, size, md5Checksum",
     supportsAllDrives: true,
   });
+  verifyRemote(created.data, size, md5);
   return { status: "create", id: created.data.id, name, size };
 }
 
 async function main() {
-  const { dryRun, keepLocal, localRoot, folderId, onlyFiles } = parseArgs();
+  const { dryRun, keepLocal, preserveExisting, localRoot, folderId, onlyFiles } = parseArgs();
   if (!existsSync(localRoot)) {
     console.error(`Local root missing: ${localRoot}`);
     process.exit(1);
@@ -287,11 +318,11 @@ async function main() {
         relDir === "."
           ? folderId
           : await ensurePath(drive, folderId, relDir, folderCache);
-      const result = await uploadFile(drive, parentId, localPath);
+      const result = await uploadFile(drive, parentId, localPath, preserveExisting);
       if (result.status === "skip") skipped += 1;
       else if (result.status === "update") updated += 1;
       else created += 1;
-      console.log(`${result.status.toUpperCase()} ${rel} (${result.size} bytes) id=${result.id}`);
+      console.log(`${result.status.toUpperCase()} ${rel} (${result.size} bytes) id=${result.id} name=${result.name}`);
       if (!keepLocal) {
         unlinkSync(localPath);
         console.log(`MOVED ${rel}`);

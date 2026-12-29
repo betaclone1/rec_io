@@ -82,7 +82,10 @@ def main() -> int:
             if done:
                 log.info("packaged %s cycle(s)", len(done))
                 for p in done:
-                    log.info("  %s (%.1f KB)", p, p.stat().st_size / 1024.0)
+                    try:
+                        log.info("  %s (%.1f KB)", p, p.stat().st_size / 1024.0)
+                    except FileNotFoundError:
+                        log.info("  %s (moved to Drive)", p.name)
             else:
                 log.info("no cycles sealed this wake (%s)", datetime.now(timezone.utc).isoformat())
         except Exception:

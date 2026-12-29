@@ -189,13 +189,16 @@ def fetch_public_trades(
     limit: int = 1000,
     sleep_s: float = 0.05,
     timeout_s: float = 30.0,
+    write_cache: bool = True,
 ) -> PublicTradesFetchResult:
     """
     Fully paginate Kalshi public markets/trades for one ticker.
-    Caches raw JSON locally. Offline mode requires a complete cache.
+    Caches raw JSON locally unless ``write_cache`` is False.
+    Offline mode requires a complete cache.
     """
     cache_path = public_trades_cache_path(ticker)
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    if write_cache:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
 
     if cache_path.is_file() and not force_refresh:
         raw = json.loads(cache_path.read_text(encoding="utf-8"))
@@ -276,9 +279,10 @@ def fetch_public_trades(
     }
     blob = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
     payload["sha256"] = sha256_bytes(blob)
-    tmp = cache_path.with_suffix(".partial.json")
-    tmp.write_text(json.dumps(payload), encoding="utf-8")
-    tmp.replace(cache_path)
+    if write_cache:
+        tmp = cache_path.with_suffix(".partial.json")
+        tmp.write_text(json.dumps(payload), encoding="utf-8")
+        tmp.replace(cache_path)
 
     return PublicTradesFetchResult(
         ticker=ticker,

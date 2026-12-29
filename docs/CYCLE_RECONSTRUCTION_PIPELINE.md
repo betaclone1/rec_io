@@ -148,7 +148,7 @@ PYTHONPATH=. .venv/bin/python scripts/cycle_recon/reconstruct.py \
 
 - Default endpoint: `GET /trade-api/v2/markets/trades` (public tape; unsigned OK; signed optional for rate consistency).
 - Fully paginate; retry with backoff; respect rate limits.
-- **File cache** keyed by `(ticker, endpoint, query hash)` under `cycle_recon_cache/kalshi_trades/`.
+- **File cache** keyed by `(ticker, endpoint, query hash)` under `cycle_recon_cache/kalshi_trades/`. `cycle_packager` does not write this cache and removes a ticker's entry once its package is on Drive.
 - Record fetch metadata: request params, page counts, `fetched_at`, completeness flag, raw response hashes.
 - Prefer file cache over writing `backtest.kalshi_historical_trades_api` (local analysis isolation). Optional read of existing DB rows is allowed as a cache hint but never required.
 

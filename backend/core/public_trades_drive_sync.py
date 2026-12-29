@@ -1,25 +1,28 @@
 """Public-trades tape refresh + tail cycle/rolling score (hourly).
 
 Default wake is **incremental**: last ``hours_back`` of tickers merged into day
-CSVs, bulk market-result refresh, PG score/rolling. Archive mode (opt-in) does
-full-day catchup + month ``tar.xz`` + Drive upload.
+CSVs, bulk market-result refresh, PG score/rolling. Every wake then moves
+closed day CSVs to Drive as daily ``tar.xz`` archives and deletes the local
+copies once Drive confirms them. Archive mode (opt-in) does full-day catchup.
 
 Does not touch Redis, monitors, tenant DML, or the live ingest path.
 """
 
 from __future__ import annotations
 
-import calendar
+import io
 import json
 import logging
 import os
+import re
+import shutil
 import subprocess
 import sys
 import tarfile
 import time
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Iterable, Optional, Sequence
+from typing import Optional, Sequence
 from zoneinfo import ZoneInfo
 
 from backend.core.cycle_gdrive_upload import (
@@ -102,9 +105,25 @@ def min_idle_sec() -> float:
 
 
 def archive_mode_enabled() -> bool:
-    """Full day catchup + month package + Drive upload (opt-in; heavy)."""
+    """Full day catchup before the daily Drive move (opt-in; heavy)."""
     raw = _env_first("PUBLIC_TRADES_DRIVE_SYNC_ARCHIVE", default="").lower()
     return raw in ("1", "true", "yes", "on")
+
+
+def keep_local_days() -> int:
+    """Eastern calendar days of day CSVs kept on disk (default 2: today + yesterday)."""
+    try:
+        return max(1, int(_env_first("PUBLIC_TRADES_KEEP_LOCAL_DAYS", default="2")))
+    except (TypeError, ValueError):
+        return 2
+
+
+def max_moves_per_wake() -> int:
+    """Cap on daily archives moved per hourly wake so a backlog drains gradually."""
+    try:
+        return max(1, int(_env_first("PUBLIC_TRADES_MAX_MOVES_PER_WAKE", default="14")))
+    except (TypeError, ValueError):
+        return 14
 
 
 def sync_enabled() -> bool:
@@ -207,18 +226,12 @@ def day_csv_incomplete(path: Path, day: date, *, today: date) -> bool:
     return last < (day_end - timedelta(minutes=20))
 
 
-def month_archive_path(series: str, year: int, month: int) -> Path:
-    mid = datetime(year, month, 15, 12, 0, tzinfo=EST)
+def day_archive_path(series: str, day: date) -> Path:
+    mid = datetime(day.year, day.month, day.day, 12, 0, tzinfo=EST)
     year_s, month_s = month_folder(mid)
     out_dir = package_root() / series / year_s / month_s
     out_dir.mkdir(parents=True, exist_ok=True)
-    tag = f"{year}-{month:02d}"
-    return out_dir / f"{series}_public_trades_{tag}_et.tar.xz"
-
-
-def _month_days(year: int, month: int) -> list[date]:
-    last = calendar.monthrange(year, month)[1]
-    return [date(year, month, d) for d in range(1, last + 1)]
+    return out_dir / f"{series}_public_trades_{day.isoformat()}_et.tar.xz"
 
 
 def pull_day(
@@ -268,209 +281,218 @@ def refresh_market_results_bulk_only(series: str) -> list[str]:
     return failed
 
 
-def refresh_market_results(series: str, months: Iterable[tuple[int, int]]) -> list[str]:
-    failed = refresh_market_results_bulk_only(series)
-    for y, m in sorted(set(months)):
-        rc = _run(
-            [
-                _python(),
-                "scripts/backtest/export_month_market_results.py",
-                "--series",
-                series,
-                "--year",
-                str(y),
-                "--month",
-                str(m),
-            ],
-            label=f"results_month:{series}:{y}-{m:02d}",
-        )
-        if rc != 0:
-            failed.append(f"results_month:{series}:{y}-{m:02d}:rc={rc}")
-    return failed
+def _write_tar_xz(out_path: Path, members: Sequence[tuple[str, Path | bytes]]) -> None:
+    """Write a ``.tar.xz`` atomically, using the xz CLI for threaded compression."""
+    tmp = out_path.with_suffix(out_path.suffix + ".tmp")
+    tmp.unlink(missing_ok=True)
 
+    def _add_all(tar: tarfile.TarFile) -> None:
+        for name, src in members:
+            if isinstance(src, bytes):
+                info = tarfile.TarInfo(name=name)
+                info.size = len(src)
+                info.mtime = int(time.time())
+                tar.addfile(info, io.BytesIO(src))
+            else:
+                tar.add(src, arcname=name)
 
-def package_month(series: str, year: int, month: int) -> Optional[Path]:
-    """Build (or rebuild) the month tar.xz. Returns path or None if nothing to pack."""
-    days = _month_days(year, month)
-    tag = f"{year}-{month:02d}"
-    members: list[tuple[str, Path]] = []
-    missing: list[str] = []
-    for d in days:
-        p = day_csv_path(series, d)
-        if p.is_file() and p.stat().st_size > 0:
-            members.append((p.name, p))
+    xz = shutil.which("xz")
+    try:
+        if xz:
+            with tmp.open("wb") as fh:
+                proc = subprocess.Popen(
+                    [xz, "-0", "-T2", "-c"], stdin=subprocess.PIPE, stdout=fh
+                )
+                try:
+                    with tarfile.open(fileobj=proc.stdin, mode="w|") as tar:
+                        _add_all(tar)
+                finally:
+                    proc.stdin.close()
+                    rc = proc.wait()
+                if rc != 0:
+                    raise RuntimeError(f"xz exited {rc} for {out_path}")
         else:
-            missing.append(d.isoformat())
+            with tarfile.open(tmp, "w:xz", preset=0) as tar:
+                _add_all(tar)
+        with tarfile.open(tmp, "r|xz") as tar:
+            got = [m.name for m in tar]
+        if got != [n for n, _ in members]:
+            raise RuntimeError(f"archive member mismatch for {out_path}: {got}")
+        tmp.replace(out_path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
-    for extra in (
-        f"{series}_market_results_{tag}_et.csv",
-        f"{series}_longshot_winners_{tag}_et.csv",
-        f"{series}_longshot_summary_{tag}_et.csv",
-    ):
-        p = TRADES_DIR / extra
-        if p.is_file() and p.stat().st_size > 0:
-            members.append((extra, p))
 
-    if not members:
-        log.warning("package skip %s %s: no members", series, tag)
+def package_day(series: str, day: date) -> Optional[Path]:
+    """Build the daily tar.xz for one day CSV. Returns path or None if no CSV."""
+    csv_path = day_csv_path(series, day)
+    if not csv_path.is_file() or csv_path.stat().st_size <= 0:
         return None
-
-    out_path = month_archive_path(series, year, month)
+    out_path = day_archive_path(series, day)
     manifest = {
         "series": series,
-        "year": year,
-        "month": month,
-        "created_at_utc": datetime.now(timezone.utc).isoformat(),
-        "day_csv_count": sum(
-            1 for n, _ in members if n.startswith(f"{series}_public_trades_")
-        ),
-        "missing_days": missing,
-        "members": [{"name": n, "bytes": p.stat().st_size} for n, p in members],
+        "day": day.isoformat(),
+        "members": [{"name": csv_path.name, "bytes": csv_path.stat().st_size}],
     }
-    manifest_path = TRADES_DIR / f"{series}_public_trades_{tag}_manifest.json"
-    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    members.append((manifest_path.name, manifest_path))
-
-    tmp = out_path.with_suffix(out_path.suffix + ".tmp")
-    if tmp.exists():
-        tmp.unlink()
-    log.info(
-        "packaging %s -> %s members=%s missing_days=%s",
-        tag,
+    _write_tar_xz(
         out_path,
-        len(members),
-        len(missing),
+        [
+            (csv_path.name, csv_path),
+            (
+                f"{series}_public_trades_{day.isoformat()}_manifest.json",
+                (json.dumps(manifest, indent=2) + "\n").encode("utf-8"),
+            ),
+        ],
     )
-    with tarfile.open(tmp, "w:xz", preset=6) as tar:
-        for name, path in members:
-            tar.add(path, arcname=name)
-    tmp.replace(out_path)
     log.info("wrote %s bytes=%s", out_path, out_path.stat().st_size)
     return out_path
 
 
-def catchup_and_package(
+def local_day_csvs(series: Sequence[str]) -> list[tuple[str, date]]:
+    """(series, day) for every non-empty day CSV on disk, oldest first."""
+    found: list[tuple[str, date]] = []
+    for ser in series:
+        prefix = f"{ser}_public_trades_"
+        for p in TRADES_DIR.glob(f"{prefix}*_et.csv"):
+            mid = p.name[len(prefix) : -len("_et.csv")]
+            if len(mid) != 10:
+                continue
+            try:
+                d = date.fromisoformat(mid)
+            except ValueError:
+                continue
+            if p.stat().st_size > 0:
+                found.append((ser, d))
+    return sorted(found, key=lambda x: (x[1], x[0]))
+
+
+def days_due_for_move(
+    series: Sequence[str], *, keep_days: Optional[int] = None, today: Optional[date] = None
+) -> list[tuple[str, date]]:
+    today = today or et_today()
+    keep = keep_local_days() if keep_days is None else max(1, keep_days)
+    cutoff = today - timedelta(days=keep - 1)
+    return [(s, d) for s, d in local_day_csvs(series) if d < cutoff]
+
+
+def flush_stale_pull_caches(series: Sequence[str], *, today: Optional[date] = None) -> int:
+    """Drop per-ticker pull caches for closed days that already have a day CSV."""
+    today = today or et_today()
+    removed = 0
+    for ser in series:
+        pat = re.compile(rf"\.cache_{re.escape(ser)}_(\d{{4}}-\d{{2}}-\d{{2}})$")
+        for c in TRADES_DIR.glob(f".cache_{ser}_*"):
+            m = pat.match(c.name)
+            if not m or not c.is_dir():
+                continue
+            d = date.fromisoformat(m.group(1))
+            csv_path = day_csv_path(ser, d)
+            if d < today and csv_path.is_file() and csv_path.stat().st_size > 0:
+                shutil.rmtree(c, ignore_errors=True)
+                removed += 1
+    return removed
+
+
+def move_day_to_drive(series: str, day: date, *, dry_run: bool = False) -> bool:
+    """Archive one day CSV to Drive and delete it locally after a verified upload."""
+    csv_path = day_csv_path(series, day)
+    if dry_run:
+        log.info("DRY_RUN move %s", csv_path)
+        return True
+    if not gdrive_upload_enabled():
+        client, token = resolve_gdrive_oauth_paths()
+        log.error("Drive upload disabled or missing OAuth (client=%s token=%s)", client, token)
+        return False
+    before = csv_path.stat()
+    archive = package_day(series, day)
+    if archive is None:
+        return True
+    ok = upload_cycle_packages([archive], preserve_existing=True, timeout_sec=1800)
+    if not ok or archive.exists():
+        # The CSV is still here; the next wake rebuilds the archive.
+        archive.unlink(missing_ok=True)
+        return False
+    after = csv_path.stat()
+    if (after.st_size, after.st_mtime_ns) != (before.st_size, before.st_mtime_ns):
+        log.warning("%s changed during archive; keeping local copy", csv_path)
+        return False
+    csv_path.unlink()
+    shutil.rmtree(TRADES_DIR / f".cache_{series}_{day.isoformat()}", ignore_errors=True)
+    log.info("moved %s %s to Drive and removed local CSV", series, day.isoformat())
+    return True
+
+
+def move_closed_days(
+    series: Sequence[str],
+    *,
+    keep_days: Optional[int] = None,
+    limit: Optional[int] = None,
+    score: bool = True,
+    dry_run: bool = False,
+) -> tuple[int, list[str]]:
+    """Score then move closed day CSVs to Drive. Returns (moved, failures)."""
+    due = days_due_for_move(series, keep_days=keep_days)
+    if limit is not None:
+        due = due[:limit]
+    if not due:
+        return 0, []
+    moved = 0
+    failed: list[str] = []
+    for ser, d in due:
+        try:
+            if score and not dry_run:
+                from backend.core.tail_backtest_cycles import score_and_upsert_range
+
+                _, score_failed = score_and_upsert_range([ser], d, d, root=TRADES_DIR)
+                if score_failed:
+                    failed.extend(score_failed)
+                    continue
+            if move_day_to_drive(ser, d, dry_run=dry_run):
+                moved += 1
+            else:
+                failed.append(f"move:{ser}:{d.isoformat()}")
+                break
+        except Exception as e:
+            log.exception("move failed %s %s", ser, d)
+            failed.append(f"move:{ser}:{d.isoformat()}:{e}")
+            break
+    return moved, failed
+
+
+def catchup_days(
     series: Sequence[str],
     *,
     lookback: int,
     workers: int,
     force_recent_days: int = 2,
-    package_months: Optional[Sequence[tuple[int, int]]] = None,
     skip_trades: bool = False,
     skip_results: bool = False,
-    skip_package: bool = False,
-) -> tuple[list[Path], list[str]]:
-    """
-    Low-load hourly path (serial): refresh today + yesterday, light market-result
-    update, re-package current month (plus previous month on the 1st).
-
-    Also force-repulls any lookback day whose CSV ends before ~23:45 ET (truncated
-    seal). Intentionally not parallel — prod hourly load stays bounded.
-    Bulk historical seeds use a separate parallel local script.
-    """
+) -> list[str]:
+    """Full-day catchup for the lookback window (archive mode)."""
     TRADES_DIR.mkdir(parents=True, exist_ok=True)
     today = et_today()
-    end = today
-    # lookback=2 → yesterday..today (same window as score_lookback_for_sync)
-    start = end - timedelta(days=max(0, lookback - 1))
+    start = today - timedelta(days=max(0, lookback - 1))
+    force_cut = today - timedelta(days=max(0, force_recent_days - 1))
     failed: list[str] = []
-    archives: list[Path] = []
-    months: set[tuple[int, int]] = {(end.year, end.month)}
-    if end.day == 1:
-        prev = end - timedelta(days=1)
-        months.add((prev.year, prev.month))
-    d = start
-    while d <= end:
-        months.add((d.year, d.month))
-        d += timedelta(days=1)
-    if package_months:
-        months.update(package_months)
-
-    force_cut = end - timedelta(days=max(0, force_recent_days - 1))
-
     if not skip_trades:
         for ser in series:
             d = start
-            while d <= end:
+            while d <= today:
                 path = day_csv_path(ser, d)
                 exists = path.is_file()
                 force = d >= force_cut
                 truncated = exists and day_csv_incomplete(path, d, today=today)
                 if force or not exists or truncated:
                     if truncated and not force:
-                        log.warning(
-                            "day CSV truncated — force re-pull %s %s",
-                            ser,
-                            d.isoformat(),
-                        )
+                        log.warning("day CSV truncated — force re-pull %s %s", ser, d.isoformat())
                     rc = pull_day(ser, d, force=True, workers=workers)
                     if rc != 0:
                         failed.append(f"trades:{ser}:{d.isoformat()}:rc={rc}")
                 d += timedelta(days=1)
-
     if not skip_results:
         for ser in series:
-            failed.extend(refresh_market_results(ser, months))
-
-    if not skip_package:
-        for ser in series:
-            for y, m in sorted(months):
-                path = package_month(ser, y, m)
-                if path is not None:
-                    archives.append(path)
-
-    return archives, failed
-
-
-def upload_archives(paths: Sequence[Path], *, dry_run: bool = False) -> bool:
-    if not paths:
-        log.info("upload: nothing to upload")
-        return True
-    if dry_run:
-        for p in paths:
-            log.info("DRY_RUN upload %s", p)
-        return True
-    if not gdrive_upload_enabled():
-        client, token = resolve_gdrive_oauth_paths()
-        log.error(
-            "Drive upload disabled or missing OAuth (client=%s token=%s)",
-            client,
-            token,
-        )
-        return False
-    return upload_cycle_packages(paths)
-
-
-def local_months_with_day_csvs(series: Sequence[str]) -> list[tuple[str, int, int]]:
-    """Scan trades dir for day CSVs; return (series, year, month) present on disk."""
-    found: set[tuple[str, int, int]] = set()
-    for ser in series:
-        prefix = f"{ser}_public_trades_"
-        for p in TRADES_DIR.glob(f"{prefix}*_et.csv"):
-            # {series}_public_trades_YYYY-MM-DD_et.csv
-            name = p.name
-            if not name.startswith(prefix) or not name.endswith("_et.csv"):
-                continue
-            mid = name[len(prefix) : -len("_et.csv")]
-            if len(mid) != 10 or mid[4] != "-" or mid[7] != "-":
-                continue
-            try:
-                d = date.fromisoformat(mid)
-            except ValueError:
-                continue
-            if p.stat().st_size <= 0:
-                continue
-            found.add((ser, d.year, d.month))
-    return sorted(found)
-
-
-def package_all_local_months(series: Sequence[str]) -> list[Path]:
-    archives: list[Path] = []
-    for ser, y, m in local_months_with_day_csvs(series):
-        path = package_month(ser, y, m)
-        if path is not None:
-            archives.append(path)
-    return archives
+            failed.extend(refresh_market_results_bulk_only(ser))
+    return failed
 
 
 def score_cycles_enabled() -> bool:
@@ -503,7 +525,7 @@ def run_hourly_incremental(
 ) -> tuple[list[str], int]:
     """
     Default wake: refresh only tickers in the recent hour window, bulk market
-    results, no month package / Drive upload.
+    results. The Drive move happens afterwards in ``run_once``.
 
     Returns ``(failures, score_lookback_days)``.
     """
@@ -547,27 +569,25 @@ def run_once(
     """
     Default = incremental hourly (recent ``hours_back`` + score/rolling).
 
-    Archive mode (``PUBLIC_TRADES_DRIVE_SYNC_ARCHIVE=1`` or ``archive=True``):
-    full-day catchup + month package + Drive upload (heavy; rare).
+    Every mode ends by moving closed day CSVs to Drive and deleting them locally.
+    Archive mode (``PUBLIC_TRADES_DRIVE_SYNC_ARCHIVE=1`` or ``archive=True``)
+    does a full-day catchup first. ``backfill_local_months`` moves every closed
+    day on disk in one pass.
     """
     ser = series_list(series)
     wk = workers if workers is not None else pull_workers()
     do_archive = archive if archive is not None else archive_mode_enabled()
     do_score = (not skip_score) and score_cycles_enabled()
-    # Incremental never packages/uploads unless caller forces archive.
-    if not do_archive and not backfill_local_months:
-        skip_package = True
-        skip_upload = True
     hb = hours if hours is not None else hours_back()
     lb = lookback if lookback is not None else lookback_days()
-    archives: list[Path] = []
     failed: list[str] = []
     score_lb = lb
+    mode = "archive" if (do_archive or backfill_local_months) else "incremental"
 
     log.info(
         "wake start mode=%s series=%s hours_back=%s lookback=%s workers=%s "
         "backfill_local=%s score=%s trades_dir=%s package_root=%s",
-        "archive" if (do_archive or backfill_local_months) else "incremental",
+        mode,
         ser,
         hb,
         lb,
@@ -580,19 +600,15 @@ def run_once(
 
     if backfill_local_months:
         if not skip_results:
-            months = {(y, m) for _, y, m in local_months_with_day_csvs(ser)}
             for s in ser:
-                failed.extend(refresh_market_results(s, months))
-        if not skip_package:
-            archives = package_all_local_months(ser)
+                failed.extend(refresh_market_results_bulk_only(s))
     elif do_archive:
-        archives, failed = catchup_and_package(
+        failed = catchup_days(
             ser,
             lookback=lb,
             workers=wk,
             skip_trades=skip_trades,
             skip_results=skip_results,
-            skip_package=skip_package,
         )
     else:
         failed, score_lb = run_hourly_incremental(
@@ -631,20 +647,29 @@ def run_once(
         except Exception as e:
             log.exception("tail_backtest_rolling_rates refresh failed")
             failed.append(f"rolling:fatal:{e}")
-    ok = True
-    if not skip_upload:
-        ok = upload_archives(archives, dry_run=dry_run_upload)
+
+    moved = 0
+    if not (skip_package or skip_upload):
+        if not dry_run_upload:
+            flushed = flush_stale_pull_caches(ser)
+            if flushed:
+                log.info("flushed %s stale pull cache dir(s)", flushed)
+        moved, move_failed = move_closed_days(
+            ser,
+            keep_days=max(keep_local_days(), score_lb),
+            limit=None if backfill_local_months else max_moves_per_wake(),
+            score=do_score,
+            dry_run=dry_run_upload,
+        )
+        failed.extend(move_failed)
     if failed:
         log.warning("failures=%s", failed)
     log.info(
-        "wake done mode=%s archives=%s scored=%s rolling=%s upload_ok=%s failures=%s",
-        "archive" if (do_archive or backfill_local_months) else "incremental",
-        len(archives),
+        "wake done mode=%s moved=%s scored=%s rolling=%s failures=%s",
+        mode,
+        moved,
         scored,
         rolling,
-        ok,
         len(failed),
     )
-    if failed or not ok:
-        return 1
-    return 0
+    return 1 if failed else 0

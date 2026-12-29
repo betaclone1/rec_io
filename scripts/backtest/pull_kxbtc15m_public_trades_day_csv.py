@@ -381,7 +381,9 @@ def main() -> int:
 
     def _one(ticker: str) -> tuple[str, list[dict[str, Any]]]:
         ticker, rows = fetch_ticker(ticker, sources=sources)
-        save_cached(cache_dir, ticker, rows, sources=source_labels)
+        # Incremental merges into the day CSV and never reads this cache.
+        if not incremental or args.keep_cache:
+            save_cached(cache_dir, ticker, rows, sources=source_labels)
         return ticker, rows
 
     with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
@@ -427,11 +429,16 @@ def main() -> int:
         key=lambda r: (str(r.get("created_time") or ""), str(r.get("trade_id") or ""))
     )
     keys = column_order(all_rows) if all_rows else PREFERRED_COLS
-    with out.open("w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=keys, extrasaction="ignore")
-        w.writeheader()
-        for r in all_rows:
-            w.writerow({k: r.get(k, "") for k in keys})
+    tmp_out = out.with_name(out.name + ".tmp")
+    try:
+        with tmp_out.open("w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=keys, extrasaction="ignore")
+            w.writeheader()
+            for r in all_rows:
+                w.writerow({k: r.get(k, "") for k in keys})
+        tmp_out.replace(out)
+    finally:
+        tmp_out.unlink(missing_ok=True)
 
     empty = sum(1 for t in tickers if not by_ticker.get(t))
     print(
@@ -446,9 +453,7 @@ def main() -> int:
         # Keep cache so a resume can refill gaps without re-pulling successes.
         return 1
     # Day CSV is the work product; drop duplicate per-ticker JSON to free disk.
-    # Incremental wakes keep cache so the next hour only hits new tickers if needed.
-    keep_cache = bool(args.keep_cache or incremental)
-    if not keep_cache and cache_dir.is_dir():
+    if not args.keep_cache and cache_dir.is_dir():
         try:
             shutil.rmtree(cache_dir)
             print(f"flushed_cache={cache_dir}", flush=True)

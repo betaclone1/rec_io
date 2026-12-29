@@ -487,3 +487,31 @@ def test_export_external_strips_proprietary(tmp_path: Path):
         meta = json.loads(tar.extractfile("meta.json").read().decode("utf-8"))
     assert meta["variant"] == "external"
     assert "strike_table.csv" not in (meta.get("tables") or {})
+
+
+def test_pending_local_cycle_packages_and_cache_cleanup(tmp_path, monkeypatch):
+    import os
+
+    from backend.core import cycle_packager as cp
+    from backend.core.cycle_recon.sources import public_trades_cache_path
+
+    monkeypatch.setenv("CYCLE_PACKAGE_ROOT", str(tmp_path / "pkg"))
+    monkeypatch.setenv("CYCLE_RECON_CACHE", str(tmp_path / "cache"))
+    ticker = "KXBTC15M-26OCT251200-00"
+    pkg = cp.package_path_for_ticker(ticker)
+    pkg.parent.mkdir(parents=True)
+    pkg.write_bytes(b"x")
+    other = pkg.parent / "KXBTC15M_public_trades_2026-10-25_et.tar.xz"
+    other.write_bytes(b"x")
+    for p in (pkg, other):
+        os.utime(p, (0, 0))
+    assert cp.pending_local_cycle_packages() == [pkg]
+
+    cache = public_trades_cache_path(ticker)
+    cache.parent.mkdir(parents=True)
+    cache.write_text("{}")
+    cp.drop_recon_cache_for_moved([pkg])
+    assert cache.exists()
+    pkg.unlink()
+    cp.drop_recon_cache_for_moved([pkg])
+    assert not cache.exists()

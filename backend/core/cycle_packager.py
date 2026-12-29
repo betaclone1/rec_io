@@ -492,6 +492,8 @@ def fetch_public_trades_csv_for_package(
                 force_refresh=force_refresh,
                 offline=False,
                 timeout_s=20.0,
+                # The tape is sealed into the package; a JSON copy would only pile up.
+                write_cache=False,
             )
         except Exception as e:
             last_err = f"public_trades fetch error: {e}"
@@ -1040,13 +1042,66 @@ def package_due_cycles(
             pending[:40] + (["…"] if len(pending) > 40 else []),
         )
 
-    if done:
-        try:
-            from backend.core.cycle_gdrive_upload import (
-                upload_cycle_packages_best_effort,
-            )
+    try:
+        from backend.core.cycle_gdrive_upload import (
+            gdrive_upload_enabled,
+            upload_cycle_packages_best_effort,
+        )
 
-            upload_cycle_packages_best_effort(done)
-        except Exception as e:
-            logger.exception("gdrive post-package hook failed: %s", e)
+        enabled = gdrive_upload_enabled()
+        to_move = list(done)
+        if enabled:
+            seen = {Path(p).resolve() for p in to_move}
+            leftovers = [
+                p for p in pending_local_cycle_packages() if p.resolve() not in seen
+            ]
+            if leftovers:
+                logger.info("retrying Drive move for %s local package(s)", len(leftovers))
+                to_move.extend(leftovers)
+        if to_move:
+            present = [Path(p) for p in to_move if Path(p).is_file()]
+            upload_cycle_packages_best_effort(to_move)
+            if enabled:
+                drop_recon_cache_for_moved(present)
+    except Exception as e:
+        logger.exception("gdrive post-package hook failed: %s", e)
     return done
+
+
+def pending_local_cycle_packages(*, min_age_sec: float = 900.0) -> List[Path]:
+    """Sealed cycle packages still on disk from an earlier failed Drive move."""
+    root = package_root()
+    if not root.is_dir():
+        return []
+    cutoff = time.time() - min_age_sec
+    out: List[Path] = []
+    for p in root.glob("*/*/*/*.tar.xz"):
+        ticker = p.name[: -len(".tar.xz")]
+        if "_public_trades_" in ticker:
+            continue
+        expected = package_path_for_ticker(ticker)
+        if expected is None or expected.resolve() != p.resolve():
+            continue
+        try:
+            if p.stat().st_mtime <= cutoff:
+                out.append(p)
+        except OSError:
+            continue
+    return sorted(out)
+
+
+def drop_recon_cache_for_moved(paths: List[Path]) -> None:
+    """Remove the raw public-trades cache for packages now held only on Drive."""
+    from backend.core.cycle_recon.sources import public_trades_cache_path
+
+    for p in paths:
+        p = Path(p)
+        if p.exists():
+            continue
+        ticker = p.name[: -len(".tar.xz")]
+        cache = public_trades_cache_path(ticker)
+        for c in (cache, cache.with_suffix(".partial.json")):
+            try:
+                c.unlink(missing_ok=True)
+            except OSError:
+                pass

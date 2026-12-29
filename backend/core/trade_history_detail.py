@@ -596,6 +596,14 @@ def fetch_spot_candles_for_market(
             "error": "No market ticker for cycle package candles",
         }
 
+    from backend.core.cycle_packager import package_path_for_ticker
+
+    # Only files fetched from Drive for this read are removed afterwards.
+    preexisting = set()
+    for ticker in tickers:
+        local = package_path_for_ticker(ticker)
+        if local is not None and local.is_file():
+            preexisting.add(local.resolve())
     resolved = ensure_cycle_packages_local(tickers)
     by_ts: dict[int, dict[str, Any]] = {}
     sources: list[str] = []
@@ -614,7 +622,7 @@ def fetch_spot_candles_for_market(
             errors.append(f"{ticker}: {type(exc).__name__}: {exc}")
         finally:
             try:
-                if path.is_file():
+                if path.is_file() and path.resolve() not in preexisting:
                     path.unlink()
             except OSError:
                 pass

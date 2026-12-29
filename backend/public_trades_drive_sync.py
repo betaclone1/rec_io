@@ -1,12 +1,11 @@
 """
 Long-running worker: keep recent public-trade day CSVs + tail cycle/rolling
-scores current (incremental hourly). Optional archive mode packages months
-and uploads to Google Drive.
+scores current (incremental hourly), then move closed day CSVs to Google Drive
+and delete them locally. Optional archive mode does a full-day catchup first.
 
 Supervisor program: ``public_trades_drive_sync``.
 
-Isolation: no Redis, no monitors, no tenant trading DML. Public REST + disk
-(+ Drive only when archive mode is on).
+Isolation: no Redis, no monitors, no tenant trading DML. Public REST + disk + Drive.
 """
 
 from __future__ import annotations
@@ -62,7 +61,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--archive",
         action="store_true",
-        help="Full-day catchup + month package + Drive upload (heavy)",
+        help="Full-day catchup before the daily Drive move (heavy)",
     )
     ap.add_argument("--lookback-days", type=int, default=None, help="Archive-mode day lookback")
     ap.add_argument("--workers", type=int, default=None)
@@ -70,7 +69,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--backfill-local-months",
         action="store_true",
-        help="Package+upload every month that already has day CSVs on disk (seed Drive)",
+        help="Move every closed day CSV on disk to Drive in one pass",
     )
     args = ap.parse_args(argv)
 

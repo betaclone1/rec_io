@@ -92,13 +92,19 @@ def _node_bin() -> Optional[str]:
     return None
 
 
-def upload_cycle_packages(paths: Sequence[Path]) -> bool:
+def upload_cycle_packages(
+    paths: Sequence[Path],
+    *,
+    preserve_existing: bool = False,
+    timeout_sec: Optional[int] = None,
+) -> bool:
     """
     Move one or more local ``.tar.xz`` packages to Drive.
 
     Returns True on success (or nothing to do). False on hard failure.
     A successful upload removes the local file so Drive is the only copy.
     Callers should log failures; files that fail to upload stay on disk.
+    ``preserve_existing`` stores a differing file beside an existing Drive copy.
     """
     files: List[Path] = []
     for p in paths:
@@ -132,6 +138,8 @@ def upload_cycle_packages(paths: Sequence[Path]) -> bool:
         os.getenv("GDRIVE_BACKTESTING_DATA_FOLDER_ID") or _DEFAULT_FOLDER_ID
     ).strip()
     cmd: List[str] = [node, str(script), "--folder-id", folder_id]
+    if preserve_existing:
+        cmd.append("--preserve-existing")
     for f in files:
         cmd.extend(["--file", str(f)])
 
@@ -146,6 +154,7 @@ def upload_cycle_packages(paths: Sequence[Path]) -> bool:
         folder_id,
         token,
     )
+    timeout = int(timeout_sec or _UPLOAD_TIMEOUT_SEC)
     try:
         proc = subprocess.run(
             cmd,
@@ -153,11 +162,11 @@ def upload_cycle_packages(paths: Sequence[Path]) -> bool:
             env=env,
             capture_output=True,
             text=True,
-            timeout=_UPLOAD_TIMEOUT_SEC,
+            timeout=timeout,
             check=False,
         )
     except subprocess.TimeoutExpired:
-        logger.error("gdrive upload timed out after %ss", _UPLOAD_TIMEOUT_SEC)
+        logger.error("gdrive upload timed out after %ss", timeout)
         return False
     except Exception as e:
         logger.exception("gdrive upload failed: %s", e)

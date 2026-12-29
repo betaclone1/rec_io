@@ -215,9 +215,9 @@ Live capture → hot PG → hourly `cycle_packager` → `backtesting_data/.../{T
 External SKU: `scripts/backtest/export_cycle_package_variant.py` (strip proprietary only).  
 Docs: `docs/HISTORICAL_CYCLE_DATA_PRODUCT.md`, `docs/MASTER_DB_SCHEMA_REFERENCE.md` (packaging section), plan `.cursor/plans/cycle-package-v4-external-sku.md`.
 
-Offline day tapes (research): `scripts/backtest/pull_kxbtc15m_public_trades_day_csv.py` → `KXBTC15M_public_trades_YYYY-MM-DD_et.csv`; month Drive bundle `package_month_public_trades_to_drive.py`. Flush per-ticker `.cache_*` after successful day CSV (rule `09-no-duplicate-historical-artifacts`).
+Offline day tapes (research): `scripts/backtest/pull_kxbtc15m_public_trades_day_csv.py` → `KXBTC15M_public_trades_YYYY-MM-DD_et.csv`; daily Drive archives via `package_month_public_trades_to_drive.py`. Flush per-ticker `.cache_*` after successful day CSV (rule `09-no-duplicate-historical-artifacts`).
 
-**Prod hourly tape + score (background only):** supervisord program `public_trades_drive_sync` (`backend/public_trades_drive_sync.py`). **Default wake is incremental:** refresh only tickers settling in the last `PUBLIC_TRADES_DRIVE_SYNC_HOURS_BACK` hours (default **2** — previous hour + safety net) via `pull_kxbtc15m_public_trades_day_csv.py --hours-back` (merge into day CSVs; keep cache), bulk-refresh market-result cache, then **(1)** upsert exact-cent LT/UT rows into canonical `historical_data.*_tail_backtest_cycles` and **(2)** recompute `historical_data.tail_backtest_rolling_rates`. No month `tar.xz` / Drive upload on the hourly path. Sleep floor `PUBLIC_TRADES_DRIVE_SYNC_MIN_IDLE_SEC` (default 300) prevents tight-loop CPU if a wake overruns the interval. **Archive mode** (`PUBLIC_TRADES_DRIVE_SYNC_ARCHIVE=1` or `--archive`): full-day catchup (lookback default `2`), month package, Drive upload under `DATA/HISTORICAL_DATA/BACKTESTING_DATA` — opt-in / rare. Direction of truth is always cycles → rolling. No Redis/monitors/trading path. Disable with `PUBLIC_TRADES_DRIVE_SYNC=0` or `features.public_trades_drive_sync: false`; skip PG scoring with `--skip-score` / `PUBLIC_TRADES_DRIVE_SYNC_SKIP_SCORE=1`. Full cycle history is seeded once with `scripts/backtest/backfill_tail_backtest_tables.py`. See §0.1.
+**Prod hourly tape + score (background only):** supervisord program `public_trades_drive_sync` (`backend/public_trades_drive_sync.py`). **Default wake is incremental:** refresh only tickers settling in the last `PUBLIC_TRADES_DRIVE_SYNC_HOURS_BACK` hours (default **2** — previous hour + safety net) via `pull_kxbtc15m_public_trades_day_csv.py --hours-back` (merge into day CSVs; no per-ticker cache), bulk-refresh market-result cache, then **(1)** upsert exact-cent LT/UT rows into canonical `historical_data.*_tail_backtest_cycles` and **(2)** recompute `historical_data.tail_backtest_rolling_rates`. Then **(3)** move closed day CSVs older than `PUBLIC_TRADES_KEEP_LOCAL_DAYS` (default 2) to Drive `DATA/HISTORICAL_DATA/BACKTESTING_DATA` as daily `{SERIES}_public_trades_YYYY-MM-DD_et.tar.xz` archives and delete the local CSV once the upload is verified. Sleep floor `PUBLIC_TRADES_DRIVE_SYNC_MIN_IDLE_SEC` (default 300) prevents tight-loop CPU if a wake overruns the interval. **Archive mode** (`PUBLIC_TRADES_DRIVE_SYNC_ARCHIVE=1` or `--archive`): full-day catchup (lookback default `2`) before the same daily Drive move — opt-in / rare. Direction of truth is always cycles → rolling. No Redis/monitors/trading path. Disable with `PUBLIC_TRADES_DRIVE_SYNC=0` or `features.public_trades_drive_sync: false`; skip PG scoring with `--skip-score` / `PUBLIC_TRADES_DRIVE_SYNC_SKIP_SCORE=1`. Full cycle history is seeded once with `scripts/backtest/backfill_tail_backtest_tables.py`. See §0.1.
 
 ---
 
@@ -265,7 +265,7 @@ Offline day tapes (research): `scripts/backtest/pull_kxbtc15m_public_trades_day_
 | Lifecycle | `docs/TRADE_LIFECYCLE_AND_AUTO_STOP_CURRENT.md` |
 | Cycle packages | `backend/core/cycle_packager.py`, `cycle_package_members.py`, `cycle_package.py` |
 | Drive | `backend/core/cycle_gdrive_upload.py` |
-| Public trades incremental + tail cycle/rolling PG (hourly bg; archive opt-in) | `backend/public_trades_drive_sync.py`, `backend/core/public_trades_drive_sync.py`, `backend/core/tail_backtest_cycles.py`, `backend/core/tail_backtest_rolling_rates.py` |
+| Public trades incremental + tail cycle/rolling PG + daily Drive move (hourly bg) | `backend/public_trades_drive_sync.py`, `backend/core/public_trades_drive_sync.py`, `backend/core/tail_backtest_cycles.py`, `backend/core/tail_backtest_rolling_rates.py` |
 
 ---
 
@@ -276,8 +276,8 @@ Offline day tapes (research): `scripts/backtest/pull_kxbtc15m_public_trades_day_
 | Script | Role |
 |--------|------|
 | `scripts/backtest/pull_kxbtc15m_public_trades_day_csv.py` | Day tape pull |
-| `scripts/backtest/package_month_public_trades_to_drive.py` | Month tape archive → Drive (manual) |
-| `backend/public_trades_drive_sync.py` | Hourly incremental tape+score; `--archive` for month tar.xz → Drive |
+| `scripts/backtest/package_month_public_trades_to_drive.py` | Move a month of day tapes → Drive as daily archives (manual) |
+| `backend/public_trades_drive_sync.py` | Hourly incremental tape+score and daily Drive move; `--archive` for full-day catchup |
 | `scripts/backtest/catchup_public_trades_and_market_results.py` | Multi-day catchup (missing days) |
 | `scripts/backtest/run_kxbtc15m_longshot_month.py` | First-≤$0.02 month (legacy) |
 | `scripts/backtest/run_kxbtc15m_longshot_limit_sweep.py` | Multi-limit ≤ sweep |

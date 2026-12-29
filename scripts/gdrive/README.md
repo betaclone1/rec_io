@@ -43,27 +43,27 @@ Nightly cron runs this after the DO droplet snapshot — see ``docs/PRODUCTION_H
 Default Drive target (``eric@rec-io.com``): ``DATA / HISTORICAL_DATA / BACKTESTING_DATA``  
 Folder ID: ``1Jlhz57hSXMYe8Yr_GtIJsaXY0GAW6L1v`` (override with ``GDRIVE_BACKTESTING_DATA_FOLDER_ID``).
 
-Mirrors local layout under that folder (e.g. ``KXBTC15M/2026/2026_07_JUL/*.tar.xz``). Creates missing subfolders. Skips uploads when a same-name file already has the same size. After a successful create, update, or same-size skip, the local ``.tar.xz`` is removed so Drive holds the only copy. Pass ``--keep-local`` to leave the local file.
+Mirrors local layout under that folder (e.g. ``KXBTC15M/2026/2026_07_JUL/*.tar.xz``). Creates missing subfolders. Skips uploads when a same-name file already has the same MD5. After a successful create, update, or skip, and once Drive's MD5 matches the local file, the local ``.tar.xz`` is removed so Drive holds the only copy. Pass ``--keep-local`` to leave the local file, or ``--preserve-existing`` to store a differing file beside the existing Drive copy.
 
-The hourly supervisor program ``cycle_packager`` calls this after each successful local package when credentials resolve (``CYCLE_GDRIVE_UPLOAD=1``; legacy ``BTC15M_CYCLE_GDRIVE_UPLOAD``). Disable with ``CYCLE_GDRIVE_UPLOAD=0``.
+The supervisor program ``cycle_packager`` calls this after each successful local package when credentials resolve (``CYCLE_GDRIVE_UPLOAD=1``; legacy ``BTC15M_CYCLE_GDRIVE_UPLOAD``). Each wake also retries any cycle package left on disk by an earlier failed move. Disable with ``CYCLE_GDRIVE_UPLOAD=0``.
 
-## Public trades + market results (month archives → Drive)
+## Public trades (daily archives → Drive)
 
 Same Drive root (``BACKTESTING_DATA``). Layout:
 
 ```
-{SERIES}/{YYYY}/{YYYY_MM_MON}/{SERIES}_public_trades_{YYYY-MM}_et.tar.xz
+{SERIES}/{YYYY}/{YYYY_MM_MON}/{SERIES}_public_trades_{YYYY-MM-DD}_et.tar.xz
 ```
 
-Members: day ``*_public_trades_*_et.csv``, month ``*_market_results_*_et.csv``, manifest JSON.
+Members: the day ``*_public_trades_*_et.csv`` and a manifest JSON. Older history (through November 2026) is stored as month bundles ``{SERIES}_public_trades_{YYYY-MM}_et.tar.xz``; days missing from or changed since those bundles are stored as daily archives.
 
-Supervisor program ``public_trades_drive_sync`` (background only — not on the live trading path) wakes hourly on a **serial low-load** path: refresh today’s day CSV per series, refresh current-month market results, rebuild the current-month archive, upload, then upsert exact-cent LT/UT rows into ``historical_data.*_tail_backtest_cycles``. Defaults stay light (``LOOKBACK_DAYS=1``, ``WORKERS=2``) — not a multi-process farm. Env: ``PUBLIC_TRADES_DRIVE_SYNC`` (auto-on when OAuth present), ``PUBLIC_TRADES_DRIVE_SYNC_INTERVAL_SEC`` (default 3600), ``PUBLIC_TRADES_DRIVE_SYNC_SKIP_SCORE=1`` to skip PG scoring. Bulk historical seed (many months) is a separate local parallel job, not the hourly prod wake.
+Supervisor program ``public_trades_drive_sync`` (background only — not on the live trading path) wakes hourly: refresh the last ``PUBLIC_TRADES_DRIVE_SYNC_HOURS_BACK`` hours (default 2) of each series' day CSV, refresh market results, upsert exact-cent LT/UT rows into ``historical_data.*_tail_backtest_cycles``, then move closed day CSVs to Drive and delete them locally after the upload is verified. ``PUBLIC_TRADES_KEEP_LOCAL_DAYS`` (default 2: today and yesterday) sets how many days stay on disk, and ``PUBLIC_TRADES_MAX_MOVES_PER_WAKE`` (default 14) caps each wake. Env: ``PUBLIC_TRADES_DRIVE_SYNC`` (auto-on when OAuth present), ``PUBLIC_TRADES_DRIVE_SYNC_INTERVAL_SEC`` (default 3600), ``PUBLIC_TRADES_DRIVE_SYNC_SKIP_SCORE=1`` to skip PG scoring.
 
 ```bash
 # One wake (dry-run upload)
 PYTHONPATH=$(pwd) .venv/bin/python backend/public_trades_drive_sync.py --once --dry-run-upload
 
-# Seed Drive from day CSVs already on disk
+# Move every closed day CSV on disk to Drive
 PYTHONPATH=$(pwd) .venv/bin/python backend/public_trades_drive_sync.py --once --backfill-local-months
 ```
 

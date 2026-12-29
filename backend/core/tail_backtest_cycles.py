@@ -532,4 +532,13 @@ def score_lookback_for_sync(
 ) -> tuple[int, list[str]]:
     today = datetime.now(EST).date()
     start = today - timedelta(days=max(0, lookback_days - 1))
-    return score_and_upsert_range(series, start, today, root=root)
+    root = root or trades_dir()
+    total = 0
+    failed: list[str] = []
+    # Skip days whose CSV is absent (e.g. already moved to Drive) so stored
+    # scores are not overwritten with empty results.
+    for ser_u, d in discover_day_csvs(series, root=root, start=start, end=today):
+        n, errs = score_and_upsert_range([ser_u], d, d, root=root)
+        total += n
+        failed.extend(errs)
+    return total, failed
